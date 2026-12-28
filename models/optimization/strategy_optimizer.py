@@ -4,37 +4,28 @@ models/optimization/strategy_optimizer.py
 
 Prescriptive optimization layer.
 
-Finds the optimal race strategy under uncertainty using Bayesian
-optimization (Optuna) over a candidate strategy pool.
+Finds the best race strategy under uncertainty in two steps:
 
-Key improvements over v1:
-  - Uses vectorized _simulate_strategy_monte_carlo() — 10-50x faster
-  - Accepts inference_context (track_id, driver_id) so predictions
-    are conditioned on the specific race, not a generic unknown track
-  - Track-specific pit loss via get_pit_loss_for_event()
-  - Candidate pool size configurable (default 100 vs old 25)
-  - Evaluation cache — same strategy never simulated twice
-  - Returns full ranked list of evaluated strategies
-  - Optuna logging suppressed for clean Airflow logs
+1. Score every legal plan. All plans for a race are built from the same few
+   thousand laps, so one model call covers them all (see models/lap_table.py).
+   Lap times are independent, so the mean and spread of a race time are exact
+   sums over its laps. A 57-lap race has about 10,000 one- and two-stop plans.
+2. Run the Monte Carlo simulation on the best plans, always including the best
+   one for each tyre order.
 """
 
-import logging
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import optuna
 
+from models.lap_table import LapTable
 from models.simulation_engine import SimulationEngine
 from models.strategy_generator import StrategyGenerator
-from models.tire_rules import validate_strategy
-
-optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
 class StrategyOptimizer:
     """
-    Finds the risk-aware optimal race strategy using Bayesian
-    optimization over a Monte Carlo simulation engine.
+    Finds the risk-aware best race strategy.
 
     Parameters
     ----------
@@ -44,15 +35,14 @@ class StrategyOptimizer:
     risk_penalty : float
         Objective = mean_time + risk_penalty * std_time
     num_simulations : int
-        Monte Carlo runs per trial
+        Monte Carlo runs per simulated plan
     max_strategies : int
-        Candidate pool size
+        How many of the best plans to simulate and return
     max_stops : int
         Max pit stops to consider
     inference_context : dict, optional
-        Extra features merged into every predict_quantiles call.
-        Use to condition predictions on a specific track and driver:
-        {"track_id": "2024_1", "driver_id": "HAM"}
+        Features shared by every lap, to condition predictions on a specific
+        track and driver: {"circuit_key": "bahrain", "driver_id": "HAM"}
     """
 
     def __init__(
@@ -68,69 +58,148 @@ class StrategyOptimizer:
     ):
         self.simulation_engine = simulation_engine
         self.race_laps = race_laps
-        self.is_wet_race = is_wet_race
         self.risk_penalty = risk_penalty
         self.num_simulations = num_simulations
+        self.max_strategies = max_strategies
+        self.max_stops = max_stops
         self.inference_context = inference_context or {}
 
-        generator = StrategyGenerator(
-            race_laps=race_laps,
-            is_wet_race=is_wet_race,
-        )
-        self.candidate_strategies = generator.generate_strategies(
-            max_stops=max_stops,
-            max_strategies=max_strategies,
-        )
+        self.generator = StrategyGenerator(race_laps=race_laps, is_wet_race=is_wet_race)
+        self.compound_orders = self.generator.compound_orders(max_stops)
 
-        if not self.candidate_strategies:
+        if not self.compound_orders:
             raise ValueError(
                 f"No valid strategies generated for {race_laps} laps "
                 f"(is_wet_race={is_wet_race})."
             )
 
-        context_str = (
-            f"circuit={self.inference_context.get('circuit_key', 'unknown')} "
-            f"team={self.inference_context.get('team_id', 'unknown')} "
-            f"driver={self.inference_context.get('driver_id', 'unknown')}"
+    # --------------------------------------------------
+    # PUBLIC API
+    # --------------------------------------------------
+
+    def optimize(self) -> Dict:
+        """Score every legal plan, simulate the best ones and rank them."""
+        lap_table = self.simulation_engine.build_lap_table(
+            self.generator, self.max_stops, self.inference_context
         )
+        candidates, plans_scored = self._best_plans(lap_table)
+
+        # One seed for all plans, so luck does not decide between close ones
+        seed = np.random.randint(2**31)
+        ranked = sorted(
+            (self._simulate(plan, lap_table, seed) for plan in candidates),
+            key=lambda result: result["objective"],
+        )
+        best = ranked[0]
+
         print(
-            f"🎯 Optimizer: {len(self.candidate_strategies)} candidates, "
-            f"{num_simulations} sims/trial, risk_penalty={risk_penalty}, "
-            f"{context_str}"
+            f"✅ Scored {plans_scored} plans, simulated {len(ranked)}. "
+            f"Best: {'-'.join(best['strategy']['compounds'])} {best['strategy']['stints']} "
+            f"— {best['mean_time']:.1f}s ± {best['std_time']:.1f}s"
         )
 
-        self._evaluation_cache: Dict[int, Dict] = {}
+        return {
+            "best_strategy": best["strategy"],
+            "expected_time": best["objective"],
+            "mean_time": best["mean_time"],
+            "std_time": best["std_time"],
+            "p10": best["p10"],
+            "p50": best["p50"],
+            "p90": best["p90"],
+            "risk_penalty": self.risk_penalty,
+            "trials": len(ranked),
+            "strategies_evaluated": plans_scored,
+            "all_evaluated": ranked,
+        }
 
     # --------------------------------------------------
-    # OPTUNA OBJECTIVE
+    # STEP 1: SCORE EVERY PLAN
     # --------------------------------------------------
 
-    def _objective(self, trial: optuna.Trial) -> float:
-        idx = trial.suggest_int("strategy_idx", 0, len(self.candidate_strategies) - 1)
-        strategy = self.candidate_strategies[idx]
+    def _best_plans(self, lap_table: LapTable) -> Tuple[List[Dict], int]:
+        """
+        Return the max_strategies best plans and the number of plans scored.
 
-        if not validate_strategy(strategy):
-            return float("inf")
+        The best plan of each tyre order comes first, then the best of the rest.
+        """
+        best_of_order, others = [], []
+        plans_scored = 0
 
-        if idx in self._evaluation_cache:
-            cached = self._evaluation_cache[idx]
-            return cached["mean_time"] + self.risk_penalty * cached["std_time"]
+        for compounds in self.compound_orders:
+            stints, scores = self._score_order(compounds, lap_table)
+            plans_scored += len(scores)
 
-        # Vectorized Monte Carlo with inference context
-        sim_times = self.simulation_engine._simulate_strategy_monte_carlo(
+            for rank, i in enumerate(np.argsort(scores)[: self.max_strategies]):
+                plan = {
+                    "stints": stints[i].tolist(),
+                    "compounds": list(compounds),
+                    "num_stops": len(compounds) - 1,
+                }
+                (others if rank else best_of_order).append((scores[i], plan))
+
+        ranked = [
+            plan
+            for group in (best_of_order, others)
+            for _, plan in sorted(group, key=lambda scored: scored[0])
+        ]
+        return ranked[: self.max_strategies], plans_scored
+
+    def _score_order(
+        self, compounds: Tuple[str, ...], lap_table: LapTable
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Score every way to split the race between these tyres.
+
+        Returns the stint lengths, one row per plan, and the objective of each.
+        """
+        limits = [self.generator.stint_limits()[c] for c in compounds]
+        shortest = self.generator.min_stint_laps
+
+        # Start from one empty plan and add a stint at a time
+        stints = np.zeros((1, 0), dtype=int)
+        done = np.zeros(1, dtype=int)
+        mean = np.zeros(1)
+        variance = np.zeros(1)
+
+        for i, compound in enumerate(compounds):
+            lengths = np.arange(shortest, limits[i] + 1)
+            plan = np.repeat(np.arange(len(done)), len(lengths))
+            stint = np.tile(lengths, len(done))
+
+            # Keep the plans whose remaining stints can still finish the race
+            laps_left = self.race_laps - done[plan] - stint
+            later = limits[i + 1:]
+            fits = (laps_left >= shortest * len(later)) & (laps_left <= sum(later))
+            plan, stint = plan[fits], stint[fits]
+
+            stint_mean, stint_variance = lap_table.stint_totals(
+                compound, i + 1, done[plan], stint
+            )
+            stints = np.column_stack([stints[plan], stint])
+            mean = mean[plan] + stint_mean
+            variance = variance[plan] + stint_variance
+            done = done[plan] + stint
+
+        pit_time = self.simulation_engine.pit_loss_seconds * (len(compounds) - 1)
+        return stints, mean + pit_time + self.risk_penalty * np.sqrt(variance)
+
+    # --------------------------------------------------
+    # STEP 2: SIMULATE THE BEST PLANS
+    # --------------------------------------------------
+
+    def _simulate(self, strategy: Dict, lap_table: LapTable, seed: int) -> Dict:
+        times = self.simulation_engine._simulate_strategy_monte_carlo(
             strategy=strategy,
             race_laps=self.race_laps,
             num_simulations=self.num_simulations,
-            inference_context=self.inference_context,
+            lap_table=lap_table,
+            seed=seed,
         )
+        mean_time = float(np.mean(times))
+        std_time = float(np.std(times))
+        p10, p50, p90 = (float(p) for p in np.percentile(times, [10, 50, 90]))
 
-        mean_time = float(np.mean(sim_times))
-        std_time = float(np.std(sim_times))
-        p10 = float(np.percentile(sim_times, 10))
-        p50 = float(np.percentile(sim_times, 50))
-        p90 = float(np.percentile(sim_times, 90))
-
-        self._evaluation_cache[idx] = {
+        return {
             "strategy": strategy,
             "mean_time": mean_time,
             "std_time": std_time,
@@ -138,49 +207,6 @@ class StrategyOptimizer:
             "p50": p50,
             "p90": p90,
             "objective": mean_time + self.risk_penalty * std_time,
-        }
-
-        return mean_time + self.risk_penalty * std_time
-
-    # --------------------------------------------------
-    # PUBLIC API
-    # --------------------------------------------------
-
-    def optimize(self, n_trials: int = 60) -> Dict:
-        """Run Bayesian optimization and return ranked results."""
-        print(f"🔍 Running {n_trials} optimization trials...")
-
-        study = optuna.create_study(direction="minimize")
-        study.optimize(self._objective, n_trials=n_trials)
-
-        best_idx = study.best_params["strategy_idx"]
-        best_strategy = self.candidate_strategies[best_idx]
-        best_cache = self._evaluation_cache.get(best_idx, {})
-
-        all_evaluated = sorted(
-            self._evaluation_cache.values(),
-            key=lambda x: x["objective"],
-        )
-
-        print(
-            f"✅ Optimization complete. "
-            f"Best: {'-'.join(best_strategy['compounds'])} "
-            f"({best_strategy['num_stops']} stop{'s' if best_strategy['num_stops'] > 1 else ''}) "
-            f"— {best_cache.get('mean_time', 0):.1f}s ± {best_cache.get('std_time', 0):.1f}s"
-        )
-
-        return {
-            "best_strategy": best_strategy,
-            "expected_time": study.best_value,
-            "mean_time": best_cache.get("mean_time", study.best_value),
-            "std_time": best_cache.get("std_time", 0.0),
-            "p10": best_cache.get("p10", 0.0),
-            "p50": best_cache.get("p50", 0.0),
-            "p90": best_cache.get("p90", 0.0),
-            "risk_penalty": self.risk_penalty,
-            "trials": n_trials,
-            "strategies_evaluated": len(self._evaluation_cache),
-            "all_evaluated": all_evaluated,
         }
 
 

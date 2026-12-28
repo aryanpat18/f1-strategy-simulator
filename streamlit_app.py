@@ -222,7 +222,7 @@ if tab_selection == "Pre-Race Strategy":
             "num_simulations": num_sims,
             "risk_penalty": risk_penalty,
         }
-        with st.spinner("Running Bayesian optimization..."):
+        with st.spinner("Comparing strategies..."):
             try:
                 result = api.optimize_strategy(payload)
             except Exception as e:

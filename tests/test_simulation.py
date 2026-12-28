@@ -6,6 +6,7 @@ import pytest
 from models.optimization.strategy_optimizer import StrategyOptimizer
 from models.post_race.counterfactual import DriverContext, Strategy, simulate_driver_cumtime
 from models.simulation_engine import SC_PACE_FACTOR, SimulationEngine
+from models.strategy_generator import StrategyGenerator
 from models.tire_rules import validate_strategy
 
 BASE = 90.0
@@ -20,6 +21,49 @@ class KnownModel:
 
     def predict_quantiles_batch(self, df):
         p50 = BASE + WEAR_PER_LAP * df["tire_age"].to_numpy(dtype=float)
+        return p50 - 1e-6, p50, p50 + 1e-6
+
+
+class TyreModel:
+    """Softer tyres are faster but wear out sooner. Laps vary by up to `spread` seconds."""
+
+    PACE = {"SOFT": 88.5, "MEDIUM": 89.6, "HARD": 90.0}
+    WEAR = {"SOFT": 0.12, "MEDIUM": 0.06, "HARD": 0.03}
+
+    def __init__(self, **spread):
+        self.spread = {"SOFT": 1e-6, "MEDIUM": 1e-6, "HARD": 1e-6, **spread}
+
+    def predict_quantiles_batch(self, df):
+        tyre = df["tire_compound"]
+        p50 = (tyre.map(self.PACE) + tyre.map(self.WEAR) * df["tire_age"]).to_numpy(dtype=float)
+        spread = tyre.map(self.spread).to_numpy(dtype=float)
+        return p50 - spread, p50, p50 + spread
+
+    def race_time(self, strategy):
+        stints = list(zip(strategy["stints"], strategy["compounds"]))
+        driving = sum(self.PACE[c] * n + self.WEAR[c] * n * (n - 1) / 2 for n, c in stints)
+        return driving + PIT_LOSS * (len(stints) - 1)
+
+    def race_spread(self, strategy):
+        """Standard deviation of the race time. A lap's variance is spread squared / 6."""
+        stints = zip(strategy["stints"], strategy["compounds"])
+        return sum(n * self.spread[c] ** 2 / 6 for n, c in stints) ** 0.5
+
+
+class EveryFeatureModel:
+    """Every lap feature changes the lap time by a different amount."""
+
+    def predict_quantiles_batch(self, df):
+        p50 = (
+            90.0
+            + df["tire_compound"].map({"SOFT": 0.0, "MEDIUM": 0.5, "HARD": 1.1})
+            + 0.07 * df["tire_age"]
+            + 0.011 * df["lap_number"]
+            + 0.9 * df["race_progress"]
+            + 0.023 * df["fuel_load"]
+            + 0.31 * df["stint_number"]
+            + df["driver_id"].map({"VER": 0.0, "HAM": 0.2})
+        ).to_numpy(dtype=float)
         return p50 - 1e-6, p50, p50 + 1e-6
 
 
@@ -76,16 +120,99 @@ def test_degradation_curve_restarts_after_the_stop(engine):
     assert curve["p50"][20] == pytest.approx(BASE)
 
 
-def test_optimizer_returns_the_best_strategy_it_evaluated(engine):
-    optimizer = StrategyOptimizer(
-        engine, race_laps=57, is_wet_race=False, risk_penalty=1.0, num_simulations=20
-    )
-    result = optimizer.optimize(n_trials=30)
+def every_legal_plan(race_laps):
+    return StrategyGenerator(race_laps).generate_strategies(max_stops=2, max_strategies=100_000)
 
-    assert result["best_strategy"] == result["all_evaluated"][0]["strategy"]
-    assert result["mean_time"] == pytest.approx(
-        min(expected_time(e["strategy"]["stints"]) for e in result["all_evaluated"]), abs=0.01
+
+def optimizer_for(model, race_laps=57, risk_penalty=1.0, max_strategies=100):
+    return StrategyOptimizer(
+        SimulationEngine(model, pit_loss_seconds=PIT_LOSS), race_laps=race_laps,
+        is_wet_race=False, risk_penalty=risk_penalty, num_simulations=50,
+        max_strategies=max_strategies,
     )
+
+
+def optimize(model, *args, **options):
+    return optimizer_for(model, *args, **options).optimize()
+
+
+def test_plans_are_scored_by_race_time_and_spread():
+    model = TyreModel(SOFT=1.0, MEDIUM=0.5, HARD=0.2)
+    optimizer = optimizer_for(model, risk_penalty=2.0)
+    table = optimizer.simulation_engine.build_lap_table(optimizer.generator, max_stops=2)
+    plans, plans_scored = optimizer._best_plans(table)
+
+    def score(plan):
+        return model.race_time(plan) + 2.0 * model.race_spread(plan)
+
+    every_plan = every_legal_plan(57)
+    best_of_order = {}
+    for plan in every_plan:
+        order = tuple(plan["compounds"])
+        best_of_order[order] = min(best_of_order.get(order, np.inf), score(plan))
+    others = sorted(score(plan) for plan in every_plan if plan not in plans[:28])
+
+    assert plans_scored == len(every_plan)
+    assert [score(plan) for plan in plans[:28]] == pytest.approx(sorted(best_of_order.values()))
+    assert [score(plan) for plan in plans[28:]] == pytest.approx(others[:72])
+
+
+@pytest.mark.parametrize("race_laps", [44, 57, 78])
+def test_optimizer_finds_the_best_of_all_legal_plans(race_laps):
+    model = TyreModel()
+    every_plan = every_legal_plan(race_laps)
+    best = min(every_plan, key=model.race_time)
+    result = optimize(model, race_laps)
+
+    assert result["strategies_evaluated"] == len(every_plan)
+    assert model.race_time(result["best_strategy"]) == pytest.approx(model.race_time(best))
+    assert result["mean_time"] == pytest.approx(model.race_time(best), abs=0.01)
+
+
+def test_optimizer_returns_the_best_plan_of_every_tyre_order():
+    model = TyreModel()
+    best_times = {}
+    for plan in every_legal_plan(57):
+        order = tuple(plan["compounds"])
+        best_times[order] = min(best_times.get(order, np.inf), model.race_time(plan))
+    returned = {}
+    for result in optimize(model)["all_evaluated"]:
+        returned.setdefault(tuple(result["strategy"]["compounds"]), result["mean_time"])
+
+    assert len(best_times) == 28
+    assert returned == pytest.approx(best_times, abs=0.01)
+
+
+def test_risk_penalty_avoids_unpredictable_tyres():
+    # SOFT is part of the fastest plan, but its laps vary by up to 3 s either way.
+    model = TyreModel(SOFT=3.0)
+
+    assert "SOFT" in optimize(model, risk_penalty=0.0)["best_strategy"]["compounds"]
+    assert "SOFT" not in optimize(model, risk_penalty=5.0)["best_strategy"]["compounds"]
+
+
+def test_optimizer_does_not_let_luck_choose_the_plan():
+    model = TyreModel(SOFT=0.5, MEDIUM=0.5, HARD=0.5)
+    fastest = min(model.race_time(plan) for plan in every_legal_plan(57))
+
+    # Several plans can tie for fastest, such as SOFT-HARD and HARD-SOFT.
+    for _ in range(5):
+        assert model.race_time(optimize(model)["best_strategy"]) == pytest.approx(fastest)
+
+
+def test_lap_table_gives_the_same_race_time_as_separate_predictions():
+    engine = SimulationEngine(EveryFeatureModel(), pit_loss_seconds=PIT_LOSS)
+    strategy = {"stints": [15, 24, 18], "compounds": ["SOFT", "HARD", "MEDIUM"]}
+    table = engine.build_lap_table(StrategyGenerator(57), 2, {"driver_id": "HAM"})
+
+    separate = engine._simulate_strategy_monte_carlo(
+        strategy, num_simulations=10, inference_context={"driver_id": "HAM"}
+    )
+    from_table = engine._simulate_strategy_monte_carlo(
+        strategy, num_simulations=10, race_laps=57, lap_table=table
+    )
+
+    assert from_table.mean() == pytest.approx(separate.mean(), abs=0.001)
 
 
 def test_auto_simulation_compares_every_tyre_order(engine):

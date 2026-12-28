@@ -119,6 +119,7 @@ models/feature_config.py  ←── SINGLE SOURCE OF TRUTH
 ### Key Performance Rule
 **NEVER call `predict_quantiles()` in loops.** Use `predict_quantiles_batch()` instead.
 Batch = 1 LightGBM forward pass for N rows. Loop = N forward passes. ~800x speedup.
+To compare many plans for one race, build one `LapTable` and pass it to every simulation.
 
 ---
 
@@ -153,13 +154,14 @@ models/
 ├── feature_config.py          # Feature contract (SINGLE SOURCE OF TRUTH) — 12 features
 ├── lap_time_model.py          # LightGBM lap-time model (p50, with p10/p90 offsets)
 ├── train_lap_time_model.py    # Training pipeline (SQL → features → train → save)
+├── lap_table.py               # Every lap a race could contain, predicted in one model call
 ├── simulation_engine.py       # Monte Carlo race simulation + degradation + safety car
 ├── modeling_engine.py         # Orchestrator (train + simulate + optimize + DB lookups)
 ├── model_config.py            # SimulationConfig, ModelConfig dataclasses
 ├── strategy_generator.py      # Generates valid race strategies (compound-specific limits)
 ├── tire_rules.py              # FIA tire rules validation
 ├── optimization/
-│   ├── strategy_optimizer.py  # Bayesian optimization (Optuna)
+│   ├── strategy_optimizer.py  # Scores every legal plan, then simulates the best ones
 │   └── optimizer_config.py    # OptimizerConfig dataclass
 └── post_race/
     ├── counterfactual.py      # Replays a finished race with different strategies
@@ -233,7 +235,7 @@ requirements-dashboard.txt     # Same as requirements.txt (kept for clarity)
 | Endpoint | Description | Status |
 |----------|-------------|--------|
 | `/simulate/auto` | Run Monte Carlo for a driver/race | Works (real preds with trained model) |
-| `/simulate/optimize` | Bayesian strategy optimization (Optuna) | Works |
+| `/simulate/optimize` | Scores every legal plan, then simulates the best 100 | Works |
 | `/simulate/degradation` | Lap-by-lap p10/p50/p90 degradation curve | Works |
 | `/simulate/safety-car` | Pit vs stay out under safety car | Works |
 | `/simulate/manual` | Time for one hand-made strategy at a fixed lap time | Works |
@@ -280,8 +282,16 @@ Every `(year, round)` ingestion deletes the existing Race row first.
 - Min stint: 5 laps
 - Max stops: configurable (default 2)
 - Wet races: only INTERMEDIATE and WET compounds
-- Pool: every compound order that can cover the distance gets an equal share, with stint lengths spread evenly. The same race always gives the same pool.
-- Pool size: 100 for `/simulate/optimize`, 60 for `/simulate/auto`. Keep it above the number of valid orders (21 to 30 for 44 to 78 laps with two stops), or some orders are left out.
+
+### `/simulate/optimize`
+- Predicts every possible lap of the race once (`LapTable`), scores every legal plan, then simulates the best 100 (`max_strategies`). The best plan of each tyre order is always included.
+- Score: mean race time + `risk_penalty` x standard deviation. Both are exact sums, because simulated laps are independent. If laps ever stop being independent, this shortcut no longer holds.
+- All plans in one run share a random seed, so luck does not decide between close plans.
+- In the response, `strategies_evaluated` counts the plans scored and `trials` the plans simulated.
+
+### `/simulate/auto`
+- Simulates a pool of 60 plans. Every compound order that can cover the distance gets an equal share, with stint lengths spread evenly.
+- Keep the pool above the number of valid orders (21 to 30 for 44 to 78 laps with two stops), or some orders are left out.
 
 ## Safety Car Rules
 - The safety car covers 3 laps, starting with the lap it is deployed on. Both options drive them at the same fixed time: 1.6 times the median predicted lap (`SC_PACE_FACTOR`).
@@ -294,8 +304,7 @@ Every `(year, round)` ingestion deletes the existing Race row first.
 
 | Issue | Where |
 |-------|-------|
-| One optimizer run simulates about 40 of its 100 candidates, because Optuna repeats some of its 60 trials. At 78 laps (Monaco) 12 runs were 3.6s off the best plan on average and 9.5s at worst. | `strategy_optimizer.py` |
-| The pool holds only a few stint splits per tyre order. At 78 laps the best plan in the pool is 1.8s off the best possible one. | `strategy_generator.py` |
+| `/simulate/auto` tries only a few stint splits per tyre order. In tests on six tracks its pick was up to 2.3s off the best possible plan (Spain, 66 laps). `/simulate/optimize` has no such gap. | `strategy_generator.py` |
 | The "pit" option in the safety-car comparison makes one stop and runs to the end, even past the tyre's stint limit. HARD-MEDIUM with a safety car on lap 20 of 57 gives 37 laps on MEDIUM (limit 30). | `simulation_engine.py` |
 | That stop always fits dry tyres, even in a wet race. | `simulation_engine.py` |
 | Tyres age at the normal rate behind the safety car. | `simulation_engine.py` |

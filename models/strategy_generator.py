@@ -75,15 +75,10 @@ class StrategyGenerator:
         The same race always gives the same pool.
         """
         orders = []
-        for num_stops in range(1, max_stops + 1):
-            for compounds in product(self.allowed_compounds, repeat=num_stops + 1):
-                # Dry races need at least two different dry compounds
-                if not self.is_wet_race and not validate_compound_rule(list(compounds)):
-                    continue
-                limits = tuple(self._compound_max(c) for c in compounds)
-                split_count = _count_splits(limits, self.race_laps, self.min_stint_laps)
-                if split_count:
-                    orders.append((compounds, limits, split_count))
+        for compounds in self.compound_orders(max_stops):
+            limits = tuple(self._compound_max(c) for c in compounds)
+            split_count = _count_splits(limits, self.race_laps, self.min_stint_laps)
+            orders.append((compounds, limits, split_count))
 
         if max_strategies < len(orders):
             orders = [orders[i] for i in _spread(len(orders), max_strategies)]
@@ -99,6 +94,23 @@ class StrategyGenerator:
             for (compounds, limits, count), share in zip(orders, shares)
             for i in _spread(count, share)
         ]
+
+    def compound_orders(self, max_stops: int) -> List[Tuple[str, ...]]:
+        """List every legal compound order that can cover the race distance."""
+        orders = []
+        for num_stops in range(1, max_stops + 1):
+            for compounds in product(self.allowed_compounds, repeat=num_stops + 1):
+                # Dry races need at least two different dry compounds
+                if not self.is_wet_race and not validate_compound_rule(list(compounds)):
+                    continue
+                limits = tuple(self._compound_max(c) for c in compounds)
+                if _count_splits(limits, self.race_laps, self.min_stint_laps):
+                    orders.append(compounds)
+        return orders
+
+    def stint_limits(self) -> Dict[str, int]:
+        """Return the longest allowed stint for each compound in this race."""
+        return {c: self._compound_max(c) for c in self.allowed_compounds}
 
     # -----------------------------
     # Internal Helpers

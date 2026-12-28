@@ -19,7 +19,7 @@ You can use it to:
 | Database | Stores races, laps, qualifying, weather and results in PostgreSQL. | `db/` |
 | Lap-time model | LightGBM model that predicts a lap from 12 inputs, such as driver, track, tyre, tyre age and fuel. | `models/lap_time_model.py` |
 | Simulation | Monte Carlo: adds up randomly drawn lap times and pit-stop time for a whole race. | `models/simulation_engine.py` |
-| Strategy search | Optuna picks which strategies to simulate and ranks them by time and consistency. | `models/optimization/` |
+| Strategy search | Scores every legal plan by expected time and consistency, about 10,000 for a 57-lap race. Then it simulates the best 100. | `models/optimization/` |
 | API | FastAPI service used by the dashboard. | `api/` |
 | Dashboard | Streamlit app with five views. | `streamlit_app.py` |
 
@@ -49,7 +49,7 @@ A hosted copy of the API is at https://f1-strategy-api-896p.onrender.com/docs. I
 
 ## Tests
 
-The tests cover the tyre rules, the strategy pool, the simulation and safety-car arithmetic, the included model and two past startup failures. They need Python 3.10 or later, but no database or network.
+The tests cover the tyre rules, the strategy search, the simulation and safety-car arithmetic, the included model and two past startup failures. They need Python 3.10 or later, but no database or network.
 
 ```bash
 pip install -r requirements-test.txt
@@ -66,6 +66,6 @@ Aryan Patel built this project with Claude Code, Anthropic's coding agent. Most 
 - **No automatic updates.** A weekly GitHub Actions job was removed because [Formula 1 blocks requests from GitHub's servers](https://github.com/theOehrly/Fast-F1/issues/988). It had never completed a run.
 - **The accuracy figure is optimistic.** Test laps were picked at random, so the model had already seen other laps from the same races.
 - **No 2026 cars.** The model was trained on 2022 to 2025 races, before the 2026 rule changes. It also had no team names to learn from.
-- **The search can miss the best plan.** It includes every possible tyre order with one or two stops, but only a few stint lengths for each, and one run simulates about 40 of its 100 candidates. By the model's own predictions, it found the best plan every time at 44, 57 and 70 laps (12 test runs each). At 78 laps its picks were 3.6 seconds slower than the best plan on average, and 9.5 at worst.
+- **At most two stops.** The search covers every legal plan with one or two stops, but none with three.
 - **The safety-car view is simple.** It assumes three slow laps. Pitting means one stop and then the same tyres to the end, even if they would not normally last that long.
 - **Drivers are simulated alone.** Traffic and overtaking are not modelled, and the spread of race times is narrower than in real races.

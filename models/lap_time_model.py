@@ -199,25 +199,19 @@ class LapTimeModel:
         if not self.models:
             self._load_models()
 
-        # Coerce every row to the expected feature schema
-        coerced_rows = [
-            self._coerce_features(features_df.iloc[i].to_dict())
-            for i in range(n)
-        ]
-        batch = pd.DataFrame(coerced_rows, columns=self.feature_columns)
+        batch = self._coerce_frame(features_df)
         self._cast_categoricals(batch)
 
         p50 = self.models["p50"].predict(batch)
 
         # Per-compound residual offsets for p10/p90
         default = self.residual_offsets.get("__default__", {"p10": -0.4, "p90": 0.4})
-        compounds = batch["tire_compound"].astype(str).values
-        p10_off = np.empty(n, dtype=float)
-        p90_off = np.empty(n, dtype=float)
-        for i, c in enumerate(compounds):
-            off = self.residual_offsets.get(c, default)
-            p10_off[i] = off["p10"]
-            p90_off[i] = off["p90"]
+        compounds = batch["tire_compound"].astype(str).to_numpy()
+        p10_off = np.full(n, default["p10"], dtype=float)
+        p90_off = np.full(n, default["p90"], dtype=float)
+        for compound, off in self.residual_offsets.items():
+            p10_off[compounds == compound] = off["p10"]
+            p90_off[compounds == compound] = off["p90"]
 
         return (
             (p50 + p10_off).astype(float),
@@ -314,6 +308,17 @@ class LapTimeModel:
         merged["regulation_era"]  = str(merged["regulation_era"])
 
         return {k: merged[k] for k in self.feature_columns}
+
+    def _coerce_frame(self, features_df: pd.DataFrame) -> pd.DataFrame:
+        """Do what _coerce_features does, for a whole DataFrame at once."""
+        return pd.DataFrame({
+            name: (
+                features_df[name].to_numpy()
+                if name in features_df.columns
+                else np.full(len(features_df), FEATURE_DEFAULTS[name])
+            )
+            for name in self.feature_columns
+        }).astype({name: type(FEATURE_DEFAULTS[name]) for name in self.feature_columns})
 
     def _cast_categoricals(self, df: pd.DataFrame) -> None:
         """Convert categorical columns to pandas category dtype in-place."""

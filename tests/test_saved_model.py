@@ -38,6 +38,21 @@ def test_more_fuel_is_never_faster(model):
     assert (p50[1:] >= p50[:-1]).all()
 
 
+def test_batch_predictions_match_single_laps(model):
+    laps = [
+        {"driver_id": driver, "circuit_key": "bahrain", "tire_compound": compound,
+         "tire_age": age, "lap_number": age + 5, "fuel_load": 50.0 - age, "stint_number": 2}
+        for driver, compound, age in [
+            ("VER", "SOFT", 3), ("HAM", "HARD", 30), ("unknown", "MEDIUM", 0),
+            ("LEC", "INTERMEDIATE", 12),
+        ]
+    ]
+    batch = model.predict_quantiles_batch(pd.DataFrame(laps))
+
+    for i, lap in enumerate(laps):
+        assert [quantile[i] for quantile in batch] == pytest.approx(model.predict_quantiles(lap))
+
+
 @pytest.mark.parametrize(
     "location, key",
     [

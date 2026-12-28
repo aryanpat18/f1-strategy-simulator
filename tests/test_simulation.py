@@ -5,11 +5,14 @@ import pytest
 
 from models.optimization.strategy_optimizer import StrategyOptimizer
 from models.post_race.counterfactual import DriverContext, Strategy, simulate_driver_cumtime
-from models.simulation_engine import SimulationEngine
+from models.simulation_engine import SC_PACE_FACTOR, SimulationEngine
+from models.tire_rules import validate_strategy
 
 BASE = 90.0
 WEAR_PER_LAP = 0.1
 PIT_LOSS = 22.0
+SC_LAP_TIME = 140.0
+SC_PIT_LOSS = 12.0
 
 
 class KnownModel:
@@ -23,6 +26,17 @@ class KnownModel:
 def expected_time(stints):
     driving = sum(BASE * n + WEAR_PER_LAP * n * (n - 1) / 2 for n in stints)
     return driving + PIT_LOSS * (len(stints) - 1)
+
+
+def expected_time_with_safety_car(stints, slow_laps, slow_lap_time=SC_LAP_TIME):
+    total, lap = 0.0, 0
+    for stint in stints:
+        for age in range(stint):
+            lap += 1
+            total += slow_lap_time if lap in slow_laps else BASE + WEAR_PER_LAP * age
+        if lap < sum(stints):
+            total += SC_PIT_LOSS if lap in slow_laps else PIT_LOSS
+    return total
 
 
 @pytest.fixture
@@ -83,6 +97,85 @@ def test_auto_simulation_compares_every_tyre_order(engine):
     assert results[0]["mean_time"] == pytest.approx(
         min(expected_time(r["strategy"]["stints"]) for r in results), abs=0.01
     )
+
+
+@pytest.mark.parametrize(
+    "stints, compounds, sc_lap, slow_laps, pit_stints",
+    [
+        # The stop on lap 15 comes before the safety car, so it costs the full 22 s.
+        ([15, 21, 21], ["SOFT", "HARD", "MEDIUM"], 30, {30, 31, 32}, [15, 15, 27]),
+        # Staying out still stops on lap 30, behind the safety car.
+        ([30, 27], ["MEDIUM", "HARD"], 29, {29, 30, 31}, [29, 28]),
+        # The race ends behind the safety car.
+        ([27, 30], ["MEDIUM", "HARD"], 56, {56, 57}, [27, 29, 1]),
+    ],
+)
+def test_safety_car_slows_its_laps_and_only_its_stops_are_cheaper(
+    engine, stints, compounds, sc_lap, slow_laps, pit_stints
+):
+    result = engine.simulate_safety_car_scenario(
+        {"stints": stints, "compounds": compounds, "num_stops": len(stints) - 1},
+        sc_lap=sc_lap, num_simulations=20, sc_laps=3,
+        sc_pit_loss_seconds=SC_PIT_LOSS, sc_neutralised_time=SC_LAP_TIME,
+    )
+    stay_out = expected_time_with_safety_car(stints, slow_laps)
+    pit = expected_time_with_safety_car(pit_stints, slow_laps)
+
+    assert result["pit_under_sc"]["strategy"]["stints"] == pit_stints
+    assert result["stay_out"]["mean_time"] == pytest.approx(stay_out, abs=0.01)
+    assert result["pit_under_sc"]["mean_time"] == pytest.approx(pit, abs=0.01)
+    assert result["time_delta"] == pytest.approx(stay_out - pit, abs=0.02)
+    assert result["recommendation"] == ("PIT" if pit < stay_out else "STAY OUT")
+
+
+def test_safety_car_laps_are_slower_than_racing_laps_by_default(engine):
+    stints = [30, 27]
+    result = engine.simulate_safety_car_scenario(
+        {"stints": stints, "compounds": ["MEDIUM", "HARD"], "num_stops": 1},
+        sc_lap=20, num_simulations=20,
+    )
+    normal_laps = [BASE + WEAR_PER_LAP * age for stint in stints for age in range(stint)]
+    slow_lap = SC_PACE_FACTOR * np.median(normal_laps)
+
+    assert slow_lap > max(normal_laps)
+    assert result["stay_out"]["mean_time"] == pytest.approx(
+        expected_time_with_safety_car(stints, {20, 21, 22}, slow_lap), abs=0.01
+    )
+
+
+@pytest.mark.parametrize(
+    "stints, compounds, sc_lap, pit_compounds",
+    [
+        ([20, 37], ["MEDIUM", "HARD"], 10, ["MEDIUM", "HARD"]),
+        # HARD would be the normal choice here, but the race needs a second compound.
+        ([30, 27], ["HARD", "MEDIUM"], 20, ["HARD", "MEDIUM"]),
+        ([37, 20], ["HARD", "SOFT"], 32, ["HARD", "MEDIUM"]),
+        # MEDIUM would be the normal choice here. SOFT can last the 16 laps.
+        ([30, 14], ["MEDIUM", "HARD"], 28, ["MEDIUM", "SOFT"]),
+    ],
+)
+def test_stop_under_the_safety_car_keeps_the_race_legal(
+    engine, stints, compounds, sc_lap, pit_compounds
+):
+    result = engine.simulate_safety_car_scenario(
+        {"stints": stints, "compounds": compounds, "num_stops": 1},
+        sc_lap=sc_lap, num_simulations=20,
+    )
+    strategy = result["pit_under_sc"]["strategy"]
+
+    assert strategy["compounds"] == pit_compounds
+    assert strategy["stints"] == [sc_lap, sum(stints) - sc_lap]
+    assert validate_strategy(strategy)
+
+
+def test_safety_car_on_the_planned_stop_changes_nothing(engine):
+    result = engine.simulate_safety_car_scenario(
+        {"stints": [20, 37], "compounds": ["MEDIUM", "HARD"], "num_stops": 1},
+        sc_lap=20, num_simulations=20,
+    )
+
+    assert result["time_delta"] == 0
+    assert result["recommendation"] == "STAY OUT"
 
 
 def test_what_if_adds_the_pit_loss_on_the_lap_of_the_stop():

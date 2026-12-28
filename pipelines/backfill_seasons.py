@@ -23,7 +23,7 @@ Usage
     python pipelines/backfill_seasons.py --no-train
 
 Run inside the Airflow container:
-    docker exec -it <airflow-worker> python /opt/airflow/pipelines/backfill_seasons.py
+    docker compose exec airflow python /app/pipelines/backfill_seasons.py
 
 Environment variables (same as the main pipeline):
     DATABASE_URL          — required
@@ -51,7 +51,7 @@ from sqlalchemy import create_engine
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from db.database import SessionLocal, Race, init_db
-from pipelines.f1_ingestion_pipeline import validate_and_ingest_f1_data
+from pipelines.ingestion import enable_fastf1_cache, validate_and_ingest_f1_data
 from models.modeling_engine import ModelingEngine
 from models.model_config import SimulationConfig, ModelConfig
 from models.optimization.optimizer_config import OptimizerConfig
@@ -62,7 +62,6 @@ from models.optimization.optimizer_config import OptimizerConfig
 # ---------------------------------------------------------------------------
 
 DEFAULT_YEARS = [2020, 2021, 2022, 2023, 2024]
-CACHE_PATH = os.getenv("FASTF1_CACHE_PATH", "/opt/airflow/cache")
 MODEL_DIR = os.getenv("MODEL_DIR", "/opt/airflow/models/artifacts")
 
 # Seconds to wait between rounds to avoid hammering the FastF1 API.
@@ -145,7 +144,7 @@ def _build_work_list(
     - Skip rounds already in the DB unless --force is set.
     - For the current year (or future years), only include completed rounds.
     """
-    fastf1.Cache.enable_cache(CACHE_PATH)
+    enable_fastf1_cache()
     work_list: List[RoundResult] = []
     today = datetime.now()
 

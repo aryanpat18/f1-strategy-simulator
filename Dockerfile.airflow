@@ -1,0 +1,12 @@
+FROM apache/airflow:2.7.1-python3.11
+
+# LightGBM needs the OpenMP runtime, which the Airflow image does not include.
+# The image's extra package sources are removed because some have been retired.
+USER root
+RUN rm -f /etc/apt/sources.list.d/* \
+    && apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+COPY requirements-pipeline.txt /tmp/requirements-pipeline.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-pipeline.txt

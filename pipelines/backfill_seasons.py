@@ -34,7 +34,6 @@ Environment variables (same as the main pipeline):
     DEFAULT_FUEL_LOAD     — default: 100.0
     OPT_NUM_SIMULATIONS   — default: 300
     OPT_RISK_PENALTY      — default: 1.0
-    OPT_N_TRIALS          — default: 40
 """
 
 import argparse
@@ -292,7 +291,6 @@ def run_backfill(
                 optimizer_config=OptimizerConfig(
                     num_simulations=int(os.getenv("OPT_NUM_SIMULATIONS", 300)),
                     risk_penalty=float(os.getenv("OPT_RISK_PENALTY", 1.0)),
-                    n_trials=int(os.getenv("OPT_N_TRIALS", 40)),
                 ),
                 db_engine=db_engine,
             )

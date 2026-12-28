@@ -6,10 +6,13 @@ Core race simulation engine.
 
 Performance note
 ----------------
+To compare many plans for one race, build one LapTable with build_lap_table()
+and pass it to _simulate_strategy_monte_carlo(). The model then runs only once.
+
 The key bottleneck in v1 was _sample_stint_laps_matrix calling
 predict_quantiles() once per tire_age in a Python loop. For a 57-lap
 race with 3 quantile models, this meant 171 individual sklearn pipeline
-predictions per strategy evaluation — ~85 seconds per Optuna trial.
+predictions per strategy evaluation — ~85 seconds per strategy.
 
 The fix: LapTimeModel now exposes predict_quantiles_batch() which
 accepts a DataFrame of N rows and calls model.predict() once,
@@ -31,6 +34,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from models.lap_table import LapTable, triangle
 from models.strategy_generator import COMPOUND_MAX_STINT, DRY_COMPOUNDS, StrategyGenerator
 from models.tire_rules import validate_compound_rule, validate_strategy
 from models.feature_config import get_regulation_era
@@ -111,13 +115,20 @@ class SimulationEngine:
             "regulation_era": get_regulation_era(year),
         }
 
+        lap_table = (
+            self.build_lap_table(generator, max_stops=2, inference_context=inference_context)
+            if strategies else None
+        )
+        seed = np.random.randint(2**31)
+
         results = []
         for strategy in strategies:
             sim_times = self._simulate_strategy_monte_carlo(
                 strategy=strategy,
                 race_laps=race_laps,
                 num_simulations=num_simulations,
-                inference_context=inference_context,
+                lap_table=lap_table,
+                seed=seed,
             )
             results.append({
                 "strategy": strategy,
@@ -140,6 +151,32 @@ class SimulationEngine:
         }
 
     # ---------------------------------------------------
+    # LAP TABLE
+    # ---------------------------------------------------
+
+    def build_lap_table(
+        self,
+        generator: StrategyGenerator,
+        max_stops: int,
+        inference_context: Optional[Dict] = None,
+    ) -> LapTable:
+        """Predict every lap that the generator's plans could contain."""
+        return LapTable(
+            predict=self._predict_quantiles,
+            race_laps=generator.race_laps,
+            stint_limits=generator.stint_limits(),
+            max_stints=max_stops + 1,
+            inference_context=inference_context,
+        )
+
+    def _predict_quantiles(self, laps: pd.DataFrame):
+        """Predict p10, p50 and p90 for a DataFrame of laps."""
+        if self.lap_time_model is None:
+            p50 = 90.0 + laps["tire_age"].to_numpy(dtype=float) * 0.05
+            return p50 - 0.3, p50, p50 + 0.3
+        return self.lap_time_model.predict_quantiles_batch(laps)
+
+    # ---------------------------------------------------
     # INTERNAL MONTE CARLO
     # ---------------------------------------------------
 
@@ -150,6 +187,8 @@ class SimulationEngine:
         race_laps: int = 0,
         inference_context: Optional[Dict] = None,
         safety_car: Optional[SafetyCarPeriod] = None,
+        lap_table: Optional[LapTable] = None,
+        seed: Optional[int] = None,
     ) -> np.ndarray:
         """
         Vectorized Monte Carlo simulation for a single strategy.
@@ -157,6 +196,10 @@ class SimulationEngine:
 
         With a safety_car period, its laps take a fixed time and stops made
         during it cost less. Tyres still age by one lap per lap.
+
+        A lap_table replaces the model calls and the inference_context. Plans
+        simulated with the same seed get the same luck on each race lap, so
+        their difference comes from the plans and not from the random draws.
         """
         if not validate_strategy(strategy):
             raise ValueError("Invalid strategy provided.")
@@ -165,6 +208,7 @@ class SimulationEngine:
         total_times = np.zeros(num_simulations, dtype=float)
         race_total_laps = race_laps or sum(strategy["stints"])
         current_race_lap = 0
+        rng = np.random if seed is None else np.random.default_rng(seed)
 
         for stint_idx, stint_laps in enumerate(strategy["stints"]):
             compound = strategy["compounds"][stint_idx]
@@ -177,6 +221,8 @@ class SimulationEngine:
                 race_total_laps=race_total_laps,
                 start_race_lap=current_race_lap,
                 inference_context=context,
+                lap_table=lap_table,
+                rng=rng,
             )
 
             if safety_car is not None:
@@ -205,6 +251,8 @@ class SimulationEngine:
         race_total_laps: int = 57,
         start_race_lap: int = 0,
         inference_context: Optional[Dict] = None,
+        lap_table: Optional[LapTable] = None,
+        rng=np.random,
     ) -> np.ndarray:
         """
         Build a (num_simulations, stint_laps) matrix of lap times.
@@ -213,6 +261,12 @@ class SimulationEngine:
         tire_age, stint_number — matching the feature_config.py contract.
         """
         context = inference_context or {}
+
+        if lap_table is not None:
+            return self._sample_laps(
+                *lap_table.stint(compound, stint_number, start_race_lap, stint_laps),
+                num_simulations, rng,
+            )
 
         # Fallback — no ML model
         if self.lap_time_model is None:
@@ -253,17 +307,17 @@ class SimulationEngine:
                 p50_arr[age] = q50
                 p90_arr[age] = q90
 
-        # Ensure valid triangular distribution (left <= mode <= right)
-        lo = np.minimum(np.minimum(p10_arr, p50_arr), p90_arr)
-        hi = np.maximum(np.maximum(p10_arr, p50_arr), p90_arr)
-        mode = np.clip(p50_arr, lo, hi)
+        return self._sample_laps(*triangle(p10_arr, p50_arr, p90_arr), num_simulations, rng)
 
-        return np.random.triangular(
-            left=lo,
-            mode=mode,
-            right=hi,
-            size=(num_simulations, stint_laps),
-        )
+    @staticmethod
+    def _sample_laps(low, mode, high, num_simulations: int, rng) -> np.ndarray:
+        """Draw a (num_simulations, laps) matrix, one lap at a time."""
+        return rng.triangular(
+            left=low[:, None],
+            mode=mode[:, None],
+            right=high[:, None],
+            size=(len(mode), num_simulations),
+        ).T
 
     # ---------------------------------------------------
     # LEGACY HELPERS

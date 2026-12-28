@@ -18,7 +18,6 @@ RUN pip install --no-cache-dir \
     pandas \
     scikit-learn \
     lightgbm \
-    optuna \
     joblib
 
 # Copy the project code

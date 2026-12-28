@@ -81,7 +81,6 @@ def run_automation_suite(**kwargs) -> None:
         optimizer_config=OptimizerConfig(
             num_simulations=int(os.getenv("OPT_NUM_SIMULATIONS", 300)),
             risk_penalty=float(os.getenv("OPT_RISK_PENALTY", 1.0)),
-            n_trials=int(os.getenv("OPT_N_TRIALS", 60)),
             max_strategies=int(os.getenv("OPT_MAX_STRATEGIES", 100)),
             max_stops=int(os.getenv("OPT_MAX_STOPS", 2)),
         ),

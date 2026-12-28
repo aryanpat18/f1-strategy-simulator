@@ -11,5 +11,4 @@ numpy<2
 scipy
 scikit-learn
 lightgbm
-optuna
 joblib

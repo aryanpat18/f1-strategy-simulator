@@ -107,7 +107,7 @@ class ModelingEngine:
         event_name: Optional[str] = None,
     ) -> Dict:
         """
-        Run Bayesian strategy optimization.
+        Score every legal strategy and simulate the best ones.
 
         When circuit_key / team_id / driver_id are provided, the optimizer
         conditions lap time predictions on that specific context.
@@ -164,7 +164,7 @@ class ModelingEngine:
             inference_context=inference_context,
         )
 
-        result = optimizer.optimize(n_trials=self.optimizer_config.n_trials)
+        result = optimizer.optimize()
         result["pit_loss_used"] = pit_loss
         return result
 

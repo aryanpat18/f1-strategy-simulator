@@ -235,7 +235,7 @@ requirements-dashboard.txt     # Same as requirements.txt (kept for clarity)
 | `/simulate/auto` | Run Monte Carlo for a driver/race | Works (real preds with trained model) |
 | `/simulate/optimize` | Bayesian strategy optimization (Optuna) | Works |
 | `/simulate/degradation` | Lap-by-lap p10/p50/p90 degradation curve | Works |
-| `/simulate/safety-car` | Pit vs stay out under safety car | Fails for some tyre choices, see Known Issues |
+| `/simulate/safety-car` | Pit vs stay out under safety car | Works |
 | `/simulate/manual` | Time for one hand-made strategy at a fixed lap time | Works |
 | `/post-race/counterfactual` | Replay a finished race with different strategies | Works |
 
@@ -277,9 +277,16 @@ Every `(year, round)` ingestion deletes the existing Race row first.
 ## Strategy Generator Rules
 - Compounds required: Must use at least 2 different dry compounds per race
 - Compound max stint limits: SOFT ≤ 20, MEDIUM ≤ 30, HARD ≤ 45, INTER ≤ 30, WET ≤ 25
-- Min stint: 5 laps (except last stint)
+- Min stint: 5 laps
 - Max stops: configurable (default 2)
 - Wet races: only INTERMEDIATE and WET compounds
+- Pool: every compound order that can cover the distance gets an equal share, with stint lengths spread evenly. The same race always gives the same pool.
+- Pool size: 100 for `/simulate/optimize`, 60 for `/simulate/auto`. Keep it above the number of valid orders (21 to 30 for 44 to 78 laps with two stops), or some orders are left out.
+
+## Safety Car Rules
+- The safety car covers 3 laps, starting with the lap it is deployed on. Both options drive them at the same fixed time: 1.6 times the median predicted lap (`SC_PACE_FACTOR`).
+- A stop during those laps costs 12s, in either option. Any other stop costs the normal pit loss.
+- The new tyre is HARD for more than 20 remaining laps, otherwise MEDIUM. If that would break the two-compound rule, another compound is chosen.
 
 ---
 
@@ -287,10 +294,11 @@ Every `(year, round)` ingestion deletes the existing Race row first.
 
 | Issue | Where |
 |-------|-------|
-| Only the first 100 generated strategies are searched. For 57 laps that covers every one-stop order but only 1 of 24 two-stop orders (SOFT-SOFT-MEDIUM). `/simulate/auto` uses the first 20, which are all one-stops at that length. | `strategy_generator.py`, `optimizer_config.py` |
-| The safety-car comparison ignores `sc_neutralised_time` and `sc_laps`, so laps behind the safety car run at full speed. | `simulation_engine.py` |
-| Its cheaper pit stop is applied to every stop in the "pit" option, including stops made before the safety car. | `simulation_engine.py` |
-| It raises an error when the new tyre leaves the race on one compound, for example HARD-MEDIUM with a safety car on lap 20 of 57. | `simulation_engine.py` |
+| One optimizer run simulates about 40 of its 100 candidates, because Optuna repeats some of its 60 trials. At 78 laps (Monaco) 12 runs were 3.6s off the best plan on average and 9.5s at worst. | `strategy_optimizer.py` |
+| The pool holds only a few stint splits per tyre order. At 78 laps the best plan in the pool is 1.8s off the best possible one. | `strategy_generator.py` |
+| The "pit" option in the safety-car comparison makes one stop and runs to the end, even past the tyre's stint limit. HARD-MEDIUM with a safety car on lap 20 of 57 gives 37 laps on MEDIUM (limit 30). | `simulation_engine.py` |
+| That stop always fits dry tyres, even in a wet race. | `simulation_engine.py` |
+| Tyres age at the normal rate behind the safety car. | `simulation_engine.py` |
 | The model has seen no 2026 races and no team names. | `models/artifacts/` |
 | Drivers are simulated independently, with no traffic or overtaking. | `post_race/counterfactual.py` |
 | `great-expectations` in `requirements-full.txt` is unused. | `requirements-full.txt` |

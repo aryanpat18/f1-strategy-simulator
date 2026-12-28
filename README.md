@@ -49,7 +49,7 @@ A hosted copy of the API is at https://f1-strategy-api-896p.onrender.com/docs. I
 
 ## Tests
 
-The tests cover the tyre rules, the simulation arithmetic, the included model and two past startup failures. They need Python 3.10 or later, but no database or network.
+The tests cover the tyre rules, the strategy pool, the simulation and safety-car arithmetic, the included model and two past startup failures. They need Python 3.10 or later, but no database or network.
 
 ```bash
 pip install -r requirements-test.txt
@@ -66,6 +66,6 @@ Aryan Patel built this project with Claude Code, Anthropic's coding agent. Most 
 - **No automatic updates.** A weekly GitHub Actions job was removed because [Formula 1 blocks requests from GitHub's servers](https://github.com/theOehrly/Fast-F1/issues/988). It had never completed a run.
 - **The accuracy figure is optimistic.** Test laps were picked at random, so the model had already seen other laps from the same races.
 - **No 2026 cars.** The model was trained on 2022 to 2025 races, before the 2026 rule changes. It also had no team names to learn from.
-- **Few two-stop plans.** The search only looks at the first 100 strategies generated. That covers at most 3 of the 20 or more possible two-stop tyre orders.
-- **The safety-car view is rough.** It does not slow the laps behind the safety car, it applies the cheaper pit stop to every stop in the race, and it fails for some tyre choices.
+- **The search can miss the best plan.** It includes every possible tyre order with one or two stops, but only a few stint lengths for each, and one run simulates about 40 of its 100 candidates. By the model's own predictions, it found the best plan every time at 44, 57 and 70 laps (12 test runs each). At 78 laps its picks were 3.6 seconds slower than the best plan on average, and 9.5 at worst.
+- **The safety-car view is simple.** It assumes three slow laps. Pitting means one stop and then the same tyres to the end, even if they would not normally last that long.
 - **Drivers are simulated alone.** Traffic and overtaking are not modelled, and the spread of race times is narrower than in real races.

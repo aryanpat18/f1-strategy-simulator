@@ -61,14 +61,14 @@ if not _check_api(API_URL):
             "If you're on **Streamlit Cloud**, add this secret "
             "(Settings → Secrets):\n"
             "```toml\n"
-            'API_URL = "https://f1-strategy-simulator-xlev.onrender.com"\n'
+            'API_URL = "https://f1-strategy-api-896p.onrender.com"\n'
             "```\n"
             "Then **Reboot app** (top-right menu)."
         )
     else:
         st.warning(
             f"**API is not responding** (`{API_URL}`). "
-            "The Render free tier takes ~30s to wake up — try refreshing in a minute."
+            "The Render free tier takes about 40s to wake up — try refreshing in a minute."
         )
     st.caption(f"Configured API URL: `{API_URL}`")
 

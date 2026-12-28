@@ -74,6 +74,17 @@ def test_optimizer_returns_the_best_strategy_it_evaluated(engine):
     )
 
 
+def test_auto_simulation_compares_every_tyre_order(engine):
+    results = engine.simulate_gp_driver(race_laps=57, driver_id="VER", num_simulations=10)["results"]
+
+    orders = {tuple(r["strategy"]["compounds"]) for r in results}
+    assert len([o for o in orders if len(o) == 2]) == 4
+    assert len([o for o in orders if len(o) == 3]) == 24
+    assert results[0]["mean_time"] == pytest.approx(
+        min(expected_time(r["strategy"]["stints"]) for r in results), abs=0.01
+    )
+
+
 def test_what_if_adds_the_pit_loss_on_the_lap_of_the_stop():
     strategy = Strategy(stints=[20, 37], compounds=["MEDIUM", "HARD"])
     driver = DriverContext(

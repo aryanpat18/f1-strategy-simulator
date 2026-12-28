@@ -82,7 +82,7 @@ class SimulationEngine:
         team_id: str = "unknown",
         year: int = 2024,
         num_simulations: int = 500,
-        max_strategies: int = 20,
+        max_strategies: int = 60,
         is_wet_race: bool = False,
     ) -> Dict:
         """Generate valid strategies, run Monte Carlo, return ranked results."""

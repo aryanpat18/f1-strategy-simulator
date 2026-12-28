@@ -1,0 +1,5 @@
+# Runs the tests. No database or network needed.
+-r requirements-pipeline.txt
+fastapi
+httpx
+pytest

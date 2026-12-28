@@ -1,6 +1,7 @@
+from functools import lru_cache
 from itertools import product
-from typing import List, Dict
-import random
+from typing import Dict, List, Tuple
+
 from models.tire_rules import validate_compound_rule
 
 # -----------------------------
@@ -64,35 +65,40 @@ class StrategyGenerator:
         max_strategies: int = 50,
     ) -> List[Dict]:
         """
-        Generate a list of valid race strategies.
-        Compound-aware: SOFT stints capped at 20 laps, MEDIUM at 30, HARD at 45.
+        Generate up to max_strategies valid race strategies.
+
+        Every compound order that can cover the distance gets an equal share
+        of the pool. Orders with fewer stint splits than their share are listed
+        in full and leave the rest to the others. If there are more orders than
+        places, the orders are picked evenly from one-stops to max_stops.
+
+        The same race always gives the same pool.
         """
-        strategies = []
-
+        orders = []
         for num_stops in range(1, max_stops + 1):
-            stint_count = num_stops + 1
-            compound_sequences = self._generate_compound_sequences(stint_count)
-
-            for compounds in compound_sequences:
-                # Skip if dry race rules violated (need 2+ different dry compounds)
-                if not self.is_wet_race and not validate_compound_rule(compounds):
+            for compounds in product(self.allowed_compounds, repeat=num_stops + 1):
+                # Dry races need at least two different dry compounds
+                if not self.is_wet_race and not validate_compound_rule(list(compounds)):
                     continue
+                limits = tuple(self._compound_max(c) for c in compounds)
+                split_count = _count_splits(limits, self.race_laps, self.min_stint_laps)
+                if split_count:
+                    orders.append((compounds, limits, split_count))
 
-                # Generate stints respecting per-compound max limits
-                stint_combos = self._generate_stint_lengths_for_compounds(compounds)
+        if max_strategies < len(orders):
+            orders = [orders[i] for i in _spread(len(orders), max_strategies)]
 
-                for stints in stint_combos:
-                    strategy = {
-                        "stints": stints,
-                        "compounds": compounds,
-                        "num_stops": num_stops,
-                    }
-                    strategies.append(strategy)
+        shares = _share_places(max_strategies, [count for _, _, count in orders])
 
-                    if len(strategies) >= max_strategies:
-                        return strategies
-
-        return strategies
+        return [
+            {
+                "stints": _nth_split(limits, self.race_laps, self.min_stint_laps, i),
+                "compounds": list(compounds),
+                "num_stops": len(compounds) - 1,
+            }
+            for (compounds, limits, count), share in zip(orders, shares)
+            for i in _spread(count, share)
+        ]
 
     # -----------------------------
     # Internal Helpers
@@ -101,60 +107,6 @@ class StrategyGenerator:
     def _compound_max(self, compound: str) -> int:
         """Return max stint length for a given compound."""
         return COMPOUND_MAX_STINT.get(compound, MAX_STINT_LAPS)
-
-    def _generate_stint_lengths_for_compounds(
-        self,
-        compounds: List[str],
-    ) -> List[List[int]]:
-        """
-        Generate realistic stint length combos that:
-          - Sum to self.race_laps
-          - Each stint respects the compound-specific max
-          - Each stint ≥ min_stint_laps
-        """
-        stint_count = len(compounds)
-        max_per_stint = [self._compound_max(c) for c in compounds]
-        valid_combinations = []
-
-        # Random sampling approach (efficient for large search spaces)
-        for _ in range(400):
-            combo = []
-            remaining = self.race_laps
-            valid = True
-
-            for i in range(stint_count - 1):
-                # Upper bound: compound max, but leave room for remaining stints
-                min_needed_rest = sum(
-                    self.min_stint_laps for _ in range(stint_count - 1 - i)
-                )
-                upper = min(max_per_stint[i], remaining - min_needed_rest)
-
-                if upper < self.min_stint_laps:
-                    valid = False
-                    break
-
-                val = random.randint(self.min_stint_laps, upper)
-                combo.append(val)
-                remaining -= val
-
-            if not valid:
-                continue
-
-            # Last stint: check it fits the compound's max
-            if (self.min_stint_laps <= remaining <= max_per_stint[stint_count - 1]
-                    and combo not in valid_combinations):
-                combo.append(remaining)
-                # Verify no combo already exists with same values
-                if combo not in valid_combinations:
-                    valid_combinations.append(combo)
-
-        return valid_combinations
-
-    def _generate_compound_sequences(self, stint_count: int) -> List[List[str]]:
-        """
-        Generates tire combinations for the given number of stints.
-        """
-        return [list(seq) for seq in product(self.allowed_compounds, repeat=stint_count)]
 
     def _is_valid_strategy(self, strategy: Dict) -> bool:
         """
@@ -177,3 +129,54 @@ class StrategyGenerator:
             return False
 
         return True
+
+
+# -----------------------------
+# Pool helpers
+# -----------------------------
+
+@lru_cache(maxsize=10_000)
+def _count_splits(limits: Tuple[int, ...], laps: int, min_stint: int) -> int:
+    """Count the ways to split laps into stints within each stint's limit."""
+    if len(limits) == 1:
+        return int(min_stint <= laps <= limits[0])
+    return sum(
+        _count_splits(limits[1:], laps - stint, min_stint)
+        for stint in range(min_stint, limits[0] + 1)
+    )
+
+
+def _nth_split(limits: Tuple[int, ...], laps: int, min_stint: int, n: int) -> List[int]:
+    """Return split n of those _count_splits counts, shortest first stint first."""
+    stints = []
+    while len(limits) > 1:
+        limits = limits[1:]
+        stint = min_stint
+        while n >= _count_splits(limits, laps - stint, min_stint):
+            n -= _count_splits(limits, laps - stint, min_stint)
+            stint += 1
+        stints.append(stint)
+        laps -= stint
+    return stints + [laps]
+
+
+def _spread(count: int, picks: int) -> List[int]:
+    """Pick evenly spaced positions from range(count), including both ends."""
+    if picks <= 0:
+        return []
+    if picks == 1:
+        return [(count - 1) // 2]
+    return [i * (count - 1) // (picks - 1) for i in range(picks)]
+
+
+def _share_places(places: int, sizes: List[int]) -> List[int]:
+    """Deal places out one at a time, skipping groups that are already full."""
+    shares = [0] * len(sizes)
+    while places > 0:
+        open_groups = [i for i, size in enumerate(sizes) if shares[i] < size][:places]
+        if not open_groups:
+            break
+        for i in open_groups:
+            shares[i] += 1
+        places -= len(open_groups)
+    return shares

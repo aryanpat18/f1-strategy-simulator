@@ -25,14 +25,29 @@ are computed per-lap inside _sample_stint_laps_matrix().
 """
 
 import random
-from typing import Dict, Optional
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
-from models.strategy_generator import StrategyGenerator
-from models.tire_rules import validate_strategy
+from models.strategy_generator import COMPOUND_MAX_STINT, DRY_COMPOUNDS, StrategyGenerator
+from models.tire_rules import validate_compound_rule, validate_strategy
 from models.feature_config import get_regulation_era
+
+# Lap time behind the safety car, relative to a normal lap. From Heilmeier et al.
+# (2020), section 3.5: https://www.mdpi.com/2076-3417/10/12/4229
+SC_PACE_FACTOR = 1.6
+
+
+@dataclass(frozen=True)
+class SafetyCarPeriod:
+    """Race laps driven behind the safety car, and what a lap and a stop cost."""
+
+    first_lap: int
+    last_lap: int
+    lap_time: float
+    pit_loss: float
 
 
 class SimulationEngine:
@@ -82,7 +97,7 @@ class SimulationEngine:
         team_id: str = "unknown",
         year: int = 2024,
         num_simulations: int = 500,
-        max_strategies: int = 20,
+        max_strategies: int = 60,
         is_wet_race: bool = False,
     ) -> Dict:
         """Generate valid strategies, run Monte Carlo, return ranked results."""
@@ -134,10 +149,14 @@ class SimulationEngine:
         num_simulations: int,
         race_laps: int = 0,
         inference_context: Optional[Dict] = None,
+        safety_car: Optional[SafetyCarPeriod] = None,
     ) -> np.ndarray:
         """
         Vectorized Monte Carlo simulation for a single strategy.
         Returns np.ndarray of shape (num_simulations,).
+
+        With a safety_car period, its laps take a fixed time and stops made
+        during it cost less. Tyres still age by one lap per lap.
         """
         if not validate_strategy(strategy):
             raise ValueError("Invalid strategy provided.")
@@ -160,11 +179,21 @@ class SimulationEngine:
                 inference_context=context,
             )
 
+            if safety_car is not None:
+                race_lap = np.arange(stint_laps) + current_race_lap + 1
+                behind_sc = (race_lap >= safety_car.first_lap) & (race_lap <= safety_car.last_lap)
+                laps_matrix[:, behind_sc] = safety_car.lap_time
+
             current_race_lap += stint_laps
             total_times += laps_matrix.sum(axis=1)
-            total_times += self.pit_loss_seconds
 
-        total_times -= self.pit_loss_seconds
+            if stint_idx < len(strategy["stints"]) - 1:
+                stop_under_sc = (
+                    safety_car is not None
+                    and safety_car.first_lap <= current_race_lap <= safety_car.last_lap
+                )
+                total_times += safety_car.pit_loss if stop_under_sc else self.pit_loss_seconds
+
         return total_times
 
     def _sample_stint_laps_matrix(
@@ -346,23 +375,26 @@ class SimulationEngine:
         num_simulations: int = 300,
         inference_context: Optional[Dict] = None,
         sc_pit_loss_seconds: float = 12.0,
-        sc_neutralised_time: float = 95.0,
+        sc_neutralised_time: Optional[float] = None,
         sc_laps: int = 3,
     ) -> Dict:
         """
         Compare 'pit under SC' vs 'stay out' for a given strategy and SC lap.
 
-        The SC bunches the field, so pit loss during SC is reduced (~12s vs ~22s)
-        because the field is going slowly. Staying out means you keep position
-        but your tyres are older; pitting means fresh rubber but reduced pit cost.
+        The field is slow behind the SC, so a stop made during it costs less
+        (~12s vs ~22s). Staying out keeps the current plan, on older tyres.
+        Pitting stops on sc_lap and runs one fresh set to the end. Both options
+        drive the same slow laps. Any stop outside the SC laps costs the normal
+        pit loss, and any stop during them costs the reduced one.
 
         Parameters
         ----------
         strategy : Strategy currently being followed
         sc_lap : Lap on which SC is deployed
         sc_pit_loss_seconds : Effective pit loss under SC (~12s)
-        sc_neutralised_time : Lap time during SC laps (slow pace)
-        sc_laps : Number of SC laps before restart
+        sc_neutralised_time : Lap time behind the SC. Defaults to SC_PACE_FACTOR
+            times the median predicted lap of the current strategy.
+        sc_laps : Number of SC laps before restart, counting sc_lap
 
         Returns
         -------
@@ -371,7 +403,8 @@ class SimulationEngine:
             "stay_out": {"mean_time": ..., "std_time": ..., "p50": ..., "strategy": ...},
             "pit_under_sc": {"mean_time": ..., "std_time": ..., "p50": ..., "strategy": ...},
             "recommendation": "PIT" or "STAY OUT",
-            "time_delta": float  (positive = pit is faster)
+            "time_delta": float  (positive = pit is faster, 0 = the plan already
+                                  makes this stop)
         }
         """
         context = inference_context or {}
@@ -380,31 +413,39 @@ class SimulationEngine:
         # Determine which stint the SC falls in
         lap_counter = 0
         sc_stint_idx = -1
-        sc_lap_in_stint = -1
         for idx, stint_len in enumerate(strategy["stints"]):
             if lap_counter + stint_len >= sc_lap:
                 sc_stint_idx = idx
-                sc_lap_in_stint = sc_lap - lap_counter
                 break
             lap_counter += stint_len
 
         if sc_stint_idx == -1:
             return {"error": f"SC lap {sc_lap} is beyond race distance {race_laps}"}
 
-        # --- OPTION A: STAY OUT (keep current strategy, add SC neutralised laps) ---
+        if sc_neutralised_time is None:
+            normal_laps = self.predict_degradation_curve(strategy, context)["p50"]
+            sc_neutralised_time = SC_PACE_FACTOR * float(np.median(normal_laps))
+
+        safety_car = SafetyCarPeriod(
+            first_lap=sc_lap,
+            last_lap=sc_lap + sc_laps - 1,
+            lap_time=sc_neutralised_time,
+            pit_loss=sc_pit_loss_seconds,
+        )
+
+        # --- OPTION A: STAY OUT (keep current strategy) ---
         stay_out_times = self._simulate_strategy_monte_carlo(
             strategy=strategy,
             race_laps=race_laps,
             num_simulations=num_simulations,
             inference_context=context,
+            safety_car=safety_car,
         )
 
         # --- OPTION B: PIT UNDER SC ---
         # Build a new strategy: pit at sc_lap, put on fresh compound
         current_compound = strategy["compounds"][sc_stint_idx]
-        # Choose best compound for remaining stint
         remaining_laps = race_laps - sc_lap
-        fresh_compound = "HARD" if remaining_laps > 20 else "MEDIUM"
 
         # New strategy: everything before sc_lap stays, then fresh stint
         pit_stints = []
@@ -424,7 +465,7 @@ class SimulationEngine:
         # Fresh stint for remaining laps
         if remaining_laps > 0:
             pit_stints.append(remaining_laps)
-            pit_compounds.append(fresh_compound)
+            pit_compounds.append(self._fresh_compound(pit_compounds, remaining_laps))
 
         pit_strategy = {
             "stints": pit_stints,
@@ -432,16 +473,17 @@ class SimulationEngine:
             "num_stops": len(pit_stints) - 1,
         }
 
-        # Simulate with reduced pit loss for the SC stop
-        original_pit_loss = self.pit_loss_seconds
-        self.pit_loss_seconds = sc_pit_loss_seconds
-        pit_times = self._simulate_strategy_monte_carlo(
-            strategy=pit_strategy,
-            race_laps=race_laps,
-            num_simulations=num_simulations,
-            inference_context=context,
-        )
-        self.pit_loss_seconds = original_pit_loss
+        if (pit_stints, pit_compounds) == (strategy["stints"], strategy["compounds"]):
+            # The plan already makes this stop, so there is nothing to compare
+            pit_times = stay_out_times
+        else:
+            pit_times = self._simulate_strategy_monte_carlo(
+                strategy=pit_strategy,
+                race_laps=race_laps,
+                num_simulations=num_simulations,
+                inference_context=context,
+                safety_car=safety_car,
+            )
 
         stay_out_mean = float(np.mean(stay_out_times))
         pit_mean = float(np.mean(pit_times))
@@ -464,3 +506,23 @@ class SimulationEngine:
             "recommendation": "PIT" if delta > 0 else "STAY OUT",
             "time_delta": round(delta, 2),
         }
+
+    @staticmethod
+    def _fresh_compound(used: List[str], remaining_laps: int) -> str:
+        """
+        Choose the tyre for the stop under the SC.
+
+        HARD for more than 20 laps, otherwise MEDIUM. If that would leave a dry
+        race on one compound, take the softest other tyre that can last the
+        distance, or the longest-lasting one if none can.
+        """
+        preferred = "HARD" if remaining_laps > 20 else "MEDIUM"
+        if validate_compound_rule(used + [preferred]):
+            return preferred
+
+        others = sorted(
+            (c for c in DRY_COMPOUNDS if c not in used), key=COMPOUND_MAX_STINT.get
+        )
+        return next(
+            (c for c in others if COMPOUND_MAX_STINT[c] >= remaining_laps), others[-1]
+        )

@@ -107,3 +107,52 @@ def get_regulation_era(year: int) -> str:
     if year <= 2025:
         return "ground_effect"
     return "2026_pu"
+
+
+# ---------------------------------------------------------------------------
+# Circuit key mapping
+# ---------------------------------------------------------------------------
+# The saved model was trained on keys taken from event names ("bahrain").
+# FastF1 describes a track by its location ("Sakhir"), and spells some of them
+# differently between seasons. Event names are not safe to use directly: in
+# 2026 the "Spanish Grand Prix" moved to Madrid. So map location -> trained key.
+
+LOCATION_TO_CIRCUIT_KEY = {
+    "austin": "united_states",
+    "baku": "azerbaijan",
+    "barcelona": "spanish",
+    "budapest": "hungarian",
+    "imola": "emilia_romagna",
+    "istanbul": "turkish",
+    "jeddah": "saudi_arabian",
+    "le_castellet": "french",
+    "lusail": "qatar",
+    "marina_bay": "singapore",
+    "melbourne": "australian",
+    "miami_gardens": "miami",
+    "monte_carlo": "monaco",
+    "montréal": "canadian",
+    "monza": "italian",
+    "mugello": "tuscan",
+    "nürburgring": "eifel",
+    "portimão": "portuguese",
+    "sakhir": "bahrain",
+    "shanghai": "chinese",
+    "silverstone": "british",
+    "sochi": "russian",
+    "spa_francorchamps": "belgian",
+    "spielberg": "austrian",
+    "suzuka": "japanese",
+    "yas_island": "abu_dhabi",
+    "yas_marina": "abu_dhabi",
+    "zandvoort": "dutch",
+}
+
+
+def get_circuit_key(location: str) -> str:
+    """
+    Map a FastF1 event location to the circuit key the model knows.
+    A track the model has not seen keeps its own normalised location.
+    """
+    normalised = location.strip().lower().replace(" ", "_").replace("-", "_")
+    return LOCATION_TO_CIRCUIT_KEY.get(normalised, normalised or "unknown")

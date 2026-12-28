@@ -1,0 +1,15 @@
+# Data ingestion and model training. Needs Python 3.10 or later.
+# FastF1 3.9 added the F1TV sign-in that Formula 1 has required since October 2026.
+fastf1>=3.9.2,<3.10
+# Airflow 2.7 needs SQLAlchemy 1.4, and pandas 2.2 and later need SQLAlchemy 2.
+pandas>=2.1.1,<2.2
+# SQLAlchemy 2.1 changed the default PostgreSQL driver from psycopg2 to psycopg.
+sqlalchemy>=1.4,<2.1
+psycopg2-binary
+# pandas 2.1 is built against numpy 1.
+numpy<2
+scipy
+scikit-learn
+lightgbm
+optuna
+joblib

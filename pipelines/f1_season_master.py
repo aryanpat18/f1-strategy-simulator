@@ -2,12 +2,18 @@ from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from datetime import datetime, timedelta
+import os
+import sys
+
 import fastf1
-import pandas as pd
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+
+from pipelines.ingestion import enable_fastf1_cache
 
 def get_completed_rounds():
     """Fetches the CURRENT year schedule and returns all rounds that have finished."""
-    fastf1.Cache.enable_cache('/opt/airflow/cache')
+    enable_fastf1_cache()
     
     # DYNAMIC YEAR: Automatically gets the current year
     current_year = datetime.now().year
